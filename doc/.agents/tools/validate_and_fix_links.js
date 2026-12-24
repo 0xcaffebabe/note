@@ -1,36 +1,38 @@
 import fs from 'fs/promises';
 import path from 'path';
 import process from 'process';
-import url from 'url';
 
-const __dirname = path.dirname(url.fileURLToPath(import.meta.url));
+// 用法: node validate_and_fix_links.js <目标目录> [--fix]
+// 默认只报告失效链接。--fix 仅移除找不到同名文件的链接并保留文字，
+// 有疑似目标的链接留待人工修正路径。
+const args = process.argv.slice(2);
+const fix = args.includes('--fix');
+const dirArg = args.find(arg => !arg.startsWith('--'));
 
-// 获取命令行参数
-const targetDir = process.argv[2] ? path.resolve(process.argv[2]) : null;
-
-if (!targetDir) {
-  console.error('请提供要扫描的目录路径');
+if (!dirArg) {
+  console.error('用法: node validate_and_fix_links.js <目标目录> [--fix]');
   process.exit(1);
 }
 
-// 递归扫描目录下所有 md 文件
+const targetDir = path.resolve(dirArg);
+
+// 递归扫描 md 文件，跳过 .agents、.git 等隐藏目录
 async function scanDir(dir) {
   const entries = await fs.readdir(dir, { withFileTypes: true });
   const results = [];
-
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...await scanDir(fullPath));
+      if (!entry.name.startsWith('.') && entry.name !== 'node_modules') {
+        results.push(...await scanDir(fullPath));
+      }
     } else if (entry.isFile() && entry.name.endsWith('.md')) {
       results.push(fullPath);
     }
   }
-
   return results;
 }
 
-// 检查文件是否存在
 async function fileExists(filePath) {
   try {
     await fs.access(filePath);
@@ -40,104 +42,53 @@ async function fileExists(filePath) {
   }
 }
 
-// 解析并验证链接
-async function validateAndFixLinksInFile(filePath, allMdFiles) {
-  let content = await fs.readFile(filePath, 'utf8');
-  const originalContent = content;
+const nameKey = filePath => path.basename(filePath).replace(/\s+/g, '').toLowerCase();
+const toDocPath = filePath => '/' + path.relative(targetDir, filePath);
 
-  // 正则表达式匹配 [text](link) 格式的 Markdown 链接
-  // 这个正则表达式支持相对路径、绝对路径以及锚点链接
-  const linkRegex = /\[([^\]]+)\]\(([^)]+\.(md|MD))\)/g;
-
-  let updatedContent = content;
-  let match;
-  let fixedCount = 0;
-  const fixedLinks = [];
-
-  // 暂存匹配结果，避免在循环中修改正在遍历的内容
-  const matches = [];
-  while ((match = linkRegex.exec(content)) !== null) {
-    matches.push({
-      fullMatch: match[0],
-      linkText: match[1],
-      linkPath: match[2]
-    });
-  }
-
-  // 处理所有匹配项
-  for (const match of matches) {
-    const { fullMatch, linkText, linkPath } = match;
-
-    // 处理相对路径
-    let absolutePath;
-    if (linkPath.startsWith('/')) {
-      // 绝对路径，相对于目标目录
-      absolutePath = path.join(targetDir, linkPath.substring(1));
-    } else {
-      // 相对路径，相对于当前文件所在目录
-      absolutePath = path.resolve(path.dirname(filePath), linkPath);
-    }
-
-    // 检查文件是否存在
-    const exists = await fileExists(absolutePath);
-
-    if (!exists) {
-      // 文件不存在，需要移除链接，保留文本
-      const replacement = linkText;
-      updatedContent = updatedContent.replace(fullMatch, replacement);
-      fixedCount++;
-      fixedLinks.push({
-        original: fullMatch,
-        replacement: replacement,
-        path: linkPath
-      });
-    }
-  }
-
-  // 如果内容有变化，写回文件
-  if (updatedContent !== originalContent) {
-    await fs.writeFile(filePath, updatedContent);
-    console.log(`已修复文件: ${filePath}，移除了 ${fixedCount} 个失效链接`);
-    for (const link of fixedLinks) {
-      console.log(`  - ${link.original} -> ${link.replacement}`);
-    }
-  } else if (fixedCount === 0) {
-    console.log(`文件 ${filePath} 无需修复`);
-  }
-
-  return {
-    file: filePath,
-    fixedCount,
-    fixedLinks
-  };
+const files = await scanDir(targetDir);
+const filesByName = new Map();
+for (const file of files) {
+  const key = nameKey(file);
+  filesByName.set(key, [...(filesByName.get(key) ?? []), file]);
 }
 
-// 主逻辑
-(async () => {
-  console.log(`开始扫描目录: ${targetDir}`);
-  
-  // 获取所有MD文件路径
-  const mdFiles = new Set((await scanDir(targetDir)).map(p => path.resolve(p)));
-  
-  console.log(`发现 ${mdFiles.size} 个 MD 文件`);
+let brokenCount = 0;
+let removedCount = 0;
 
-  let totalFixedCount = 0;
-  let processedFiles = 0;
-  
-  // 遍历每个MD文件，验证并修复链接
-  for (const file of mdFiles) {
-    try {
-      const result = await validateAndFixLinksInFile(file, mdFiles);
-      totalFixedCount += result.fixedCount;
-      if (result.fixedCount > 0) {
-        processedFiles++;
-      }
-    } catch (error) {
-      console.error(`处理文件时出错 ${file}:`, error.message);
+for (const file of files) {
+  const content = await fs.readFile(file, 'utf8');
+  const removable = new Set();
+
+  // 匹配 [text](path.md)，允许带锚点；忽略外部链接
+  for (const [fullMatch, , linkPath] of content.matchAll(/\[([^\]]+)\]\(([^)#]+\.md)(?:#[^)]*)?\)/gi)) {
+    if (/^[a-z][a-z\d+.-]*:/i.test(linkPath)) continue;
+    const absolutePath = linkPath.startsWith('/')
+      ? path.join(targetDir, linkPath)
+      : path.resolve(path.dirname(file), linkPath);
+    if (await fileExists(absolutePath)) continue;
+
+    brokenCount++;
+    const candidates = filesByName.get(nameKey(linkPath)) ?? [];
+    console.log(`${toDocPath(file)}\n  失效: ${fullMatch}`);
+    if (candidates.length > 0) {
+      console.log(`  疑似目标: ${candidates.map(toDocPath).join('，')}`);
+    } else {
+      removable.add(fullMatch);
     }
   }
 
-  console.log('\n修复完成！');
-  console.log(`总共处理了 ${processedFiles} 个文件`);
-  console.log(`总共移除了 ${totalFixedCount} 个失效链接`);
-})();
+  if (fix && removable.size > 0) {
+    let updated = content;
+    for (const link of removable) {
+      const text = link.slice(1, link.indexOf(']('));
+      removedCount += updated.split(link).length - 1;
+      updated = updated.split(link).join(text);
+    }
+    await fs.writeFile(file, updated);
+  }
+}
+
+console.log(`\n扫描 ${files.length} 个文件，发现 ${brokenCount} 个失效链接，移除 ${removedCount} 个。`);
+if (!fix && brokenCount > 0) {
+  console.log('当前为只读模式。先修正有疑似目标的路径，再加 --fix 移除其余失效链接。');
+}

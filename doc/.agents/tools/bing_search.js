@@ -1,10 +1,23 @@
-import { JSDOM } from 'jsdom'
 import puppeteer from 'puppeteer';
 
 const keywords = process.argv.slice(2);
 
 const query = keywords.map(keyword => encodeURIComponent(keyword)).join('+');
 const url = `https://www.bing.com/search?go=%E6%90%9C%E7%B4%A2&q=${query}&qs=ds&form=QBRE`;
+
+// 必应结果为跳转链接，真实网址以 base64url 编码在 u 参数中（前缀 a1）
+function resolveUrl(href) {
+  try {
+    const target = new URL(href).searchParams.get('u');
+    if (target?.startsWith('a1')) {
+      const decoded = Buffer.from(target.slice(2), 'base64url').toString('utf8');
+      if (/^https?:\/\//.test(decoded)) return decoded;
+    }
+  } catch {
+    // 解析失败时保留原链接
+  }
+  return href;
+}
 
 const browser = await puppeteer.launch({
   args: ['--no-sandbox']
@@ -27,7 +40,7 @@ for (const item of results) {
   const descEl = await item.$('p.b_lineclamp2');
 
   const title = await titleEl.evaluate(el => el.textContent);
-  const href = await titleEl.evaluate(el => el.href);
+  const href = resolveUrl(await titleEl.evaluate(el => el.href));
   const desc = descEl ? await descEl.evaluate(el => el.textContent) : '';
 
   parsedResults.push({ title, href, desc });
